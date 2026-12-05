@@ -95,6 +95,7 @@ from src.constants import (
     TIMEOUT_GENERATE_COPYRIGHT,
 )
 from src.client_tool_policy import ensure_tool_visible, filter_tools
+from src.utils.event_loop_guard import install_event_loop_guard
 from src.utils.path_guard import validate_tool_paths
 
 
@@ -690,6 +691,15 @@ async def run_server():
     """运行 MCP Server"""
     global _server_start_time
     _server_start_time = time.monotonic()
+    # Windows ProactorEventLoop 的 self-pipe 一旦读取失败（WinError 121），
+    # 循环不会重建它，主协程会永久等待，进程变成不响应请求的僵尸。
+    # 这里捕获该致命错误后先原地重建 self-pipe；重建失败或反复损坏才退出，
+    # 让 MCP 客户端重新拉起实例，避免僵尸连接。
+    try:
+        install_event_loop_guard(asyncio.get_running_loop())
+    except Exception:
+        # 看护安装失败不应阻止服务启动，但必须留下明确日志。
+        logger.exception("安装事件循环 self-pipe 看护失败，将跳过僵尸保护")
     logger.info(f"启动 Daofy v{__version__}")
     logger.info(f"{__copyright__}")
 
