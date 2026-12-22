@@ -379,13 +379,32 @@ begin
 end;
 
 function TAutomationProcessor.DoDlgClick(const Param: string): string;
-var F: TForm; PM: TPopupMenu;
+var
+  F: TForm;
+  PM: TPopupMenu;
+  MenuTarget: string;
+  MenuName: string;
+  Sep: Integer;
+  Obj: TObject;
 begin
   F := Screen.ActiveForm;
   if F = nil then Exit('NOF');
-  PM := F.PopupMenu;
+
+  // 支持 MenuComponent|Caption，适用于未挂在 Form.PopupMenu 上的运行时菜单。
+  MenuTarget := Param;
+  Sep := Pos('|', MenuTarget);
+  if Sep > 0 then begin
+    MenuName := Trim(Copy(MenuTarget, 1, Sep - 1));
+    MenuTarget := Trim(Copy(MenuTarget, Sep + 1, MaxInt));
+    Obj := FindNamedControl(MenuName);
+    if not (Obj is TPopupMenu) then
+      Exit('NPM:' + MenuName);
+    PM := TPopupMenu(Obj);
+  end else
+    PM := F.PopupMenu;
+
   if PM = nil then Exit('NOP');
-  Result := FindClick(PM.Items, Param);
+  Result := FindClick(PM.Items, MenuTarget);
 end;
 
 { ── 控件操作 ── }

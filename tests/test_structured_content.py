@@ -314,6 +314,43 @@ class TestEntryPoint:
         assert nn is not None and nn.value == "NewName"
 
     @pytest.mark.asyncio
+    async def test_set_nonexistent_path_does_not_write(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        before = open(temp_json, "rb").read()
+        r = await handle_structured_content(
+            {"action": "set", "file_path": temp_json, "path": "$.no.such.node", "value": "X"}
+        )
+        assert r["status"] == "failed"
+        assert "无匹配" in r["error"]
+        assert r["data"]["modified_count"] == 0
+        assert r["data"]["file_modified"] is False
+        assert open(temp_json, "rb").read() == before
+
+    @pytest.mark.asyncio
+    async def test_set_nonexistent_file(self):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content(
+            {"action": "set", "file_path": "/nonexistent/settings.json", "path": "$.a", "value": 1}
+        )
+        assert r["status"] == "failed" and "文件不存在" in r["error"]
+
+    @pytest.mark.asyncio
+    async def test_set_nonexistent_path_keeps_xml_comments(self):
+        from src.tools.structured_content import handle_structured_content
+        xml = '<?xml version="1.0"?><root><!--keep me--><a>1</a></root>'
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", delete=False, encoding="utf-8") as f:
+            f.write(xml)
+            path = f.name
+        try:
+            r = await handle_structured_content(
+                {"action": "set", "file_path": path, "path": "$.root.nope", "value": "X"}
+            )
+            assert r["status"] == "failed"
+            assert "keep me" in open(path, encoding="utf-8").read()
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.asyncio
     async def test_read_xml(self, temp_xml):
         from src.tools.structured_content import handle_structured_content
         r = await handle_structured_content({"action": "read", "file_path": temp_xml})
@@ -342,3 +379,205 @@ class TestEntryPoint:
         from src.tools.structured_content import handle_structured_content
         r = await handle_structured_content({"action": "read", "file_path": temp_json, "path": "$.name"})
         assert r["status"] == "success" and r["data"]["match_count"] == 1 and r["data"]["value"] == "MyForm"
+
+
+class TestAddAction:
+    @pytest.mark.asyncio
+    async def test_add_scalar_to_object(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$", "key": "debug", "value": True,
+        })
+        assert r["status"] == "success" and r["data"]["key"] == "debug"
+        node, _ = read_file(temp_json)
+        added = node.child_by_key("debug")
+        assert added is not None and added.kind == "boolean" and added.value is True
+
+    @pytest.mark.asyncio
+    async def test_add_nested_object_value(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$",
+            "key": "database", "value": {"host": "localhost", "pool": [1, 2]},
+        })
+        assert r["status"] == "success" and r["data"]["kind"] == "object"
+        node, _ = read_file(temp_json)
+        db = node.child_by_key("database")
+        assert db is not None and db.child_by_key("host").value == "localhost"
+        assert db.child_by_key("pool").kind == "array"
+
+    @pytest.mark.asyncio
+    async def test_add_to_array_appends(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$.items", "value": 4,
+        })
+        assert r["status"] == "success"
+        node, _ = read_file(temp_json)
+        assert [c.value for c in node.child_by_key("items").children] == [1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_add_missing_parent_fails(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        before = open(temp_json, "rb").read()
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$.nope", "key": "x", "value": 1,
+        })
+        assert r["status"] == "failed" and "无匹配" in r["error"]
+        assert r["data"]["file_modified"] is False
+        assert open(temp_json, "rb").read() == before
+
+    @pytest.mark.asyncio
+    async def test_add_existing_key_fails(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        before = open(temp_json, "rb").read()
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$", "key": "name", "value": "X",
+        })
+        assert r["status"] == "failed" and "已存在" in r["error"]
+        assert open(temp_json, "rb").read() == before
+
+    @pytest.mark.asyncio
+    async def test_add_to_leaf_fails(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_json, "path": "$.name", "key": "x", "value": 1,
+        })
+        assert r["status"] == "failed" and "叶子" in r["error"]
+
+    @pytest.mark.asyncio
+    async def test_add_xml_child(self, temp_xml):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "add", "file_path": temp_xml, "path": "$.root", "key": "author", "value": "me",
+        })
+        assert r["status"] == "success" and r["data"]["key"] == "author"
+        node, _ = read_file(temp_xml)
+        assert node.child_by_key("author").value == "me"
+
+    @pytest.mark.asyncio
+    async def test_add_dfm_is_blocked(self):
+        from src.tools.structured_content import handle_structured_content
+        dfm = "object Form1: TForm1\n  Left = 0\nend\n"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dfm", delete=False, encoding="utf-8", newline="") as f:
+            f.write(dfm)
+            path = f.name
+        try:
+            for payload in (
+                {"action": "add", "file_path": path, "path": "$.Form1", "key": "Button1", "value": "x"},
+                {"action": "set", "file_path": path, "path": "$.Form1.Left", "value": 10},
+            ):
+                r = await handle_structured_content(payload)
+                assert r["status"] == "failed" and "manage_component" in r["error"]
+                assert open(path, encoding="utf-8").read() == dfm
+        finally:
+            os.unlink(path)
+
+
+class TestSetUpsert:
+    @pytest.mark.asyncio
+    async def test_set_missing_path_hints_create(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content(
+            {"action": "set", "file_path": temp_json, "path": "$.nope", "value": 1}
+        )
+        assert r["status"] == "failed" and "create=True" in r["error"]
+
+    @pytest.mark.asyncio
+    async def test_set_create_nested_path(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.database.pool.size", "value": 10, "create": True,
+        })
+        assert r["status"] == "success" and r["data"]["created_count"] == 3
+        node, _ = read_file(temp_json)
+        db = node.child_by_key("database")
+        assert db.child_by_key("pool").child_by_key("size").value == 10
+
+    @pytest.mark.asyncio
+    async def test_set_create_array_append_at_length(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.items[3]", "value": 4, "create": True,
+        })
+        assert r["status"] == "success" and r["data"]["created_count"] == 1
+        node, _ = read_file(temp_json)
+        assert [c.value for c in node.child_by_key("items").children] == [1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_set_create_array_index_out_of_range(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        before = open(temp_json, "rb").read()
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.items[5]", "value": 4, "create": True,
+        })
+        assert r["status"] == "failed" and "越界" in r["error"]
+        assert open(temp_json, "rb").read() == before
+
+    @pytest.mark.asyncio
+    async def test_set_create_rejects_wildcard(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.items[*].x", "value": 1, "create": True,
+        })
+        assert r["status"] == "failed" and "不支持" in r["error"]
+
+    @pytest.mark.asyncio
+    async def test_set_create_existing_path_no_create(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.name", "value": "New", "create": True,
+        })
+        assert r["status"] == "success"
+        assert r["data"]["created_count"] == 0 and r["data"]["modified_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_set_create_xml_nested(self, temp_xml):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_xml,
+            "path": "$.root.meta.author", "value": "me", "create": True,
+        })
+        assert r["status"] == "success"
+        node, _ = read_file(temp_xml)
+        meta = node.child_by_key("meta")
+        assert meta.child_by_key("author").value == "me"
+
+    @pytest.mark.asyncio
+    async def test_set_dict_value_replaces_subtree(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json,
+            "path": "$.name", "value": {"first": "a", "last": "b"},
+        })
+        assert r["status"] == "success"
+        node, _ = read_file(temp_json)
+        assert node.child_by_key("name").kind == "object"
+        assert node.child_by_key("name").child_by_key("first").value == "a"
+
+    @pytest.mark.asyncio
+    async def test_set_multiple_matches_rejected_by_default(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        before = open(temp_json, "rb").read()
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json, "path": "$.items[*]", "value": 0,
+        })
+        assert r["status"] == "failed" and "3 个节点" in r["error"] and "all=True" in r["error"]
+        assert r["data"]["match_count"] == 3
+        assert r["data"]["matches"] == ["$.items[0]", "$.items[1]", "$.items[2]"]
+        assert open(temp_json, "rb").read() == before
+
+    @pytest.mark.asyncio
+    async def test_set_multiple_matches_all_flag(self, temp_json):
+        from src.tools.structured_content import handle_structured_content
+        r = await handle_structured_content({
+            "action": "set", "file_path": temp_json, "path": "$.items[*]", "value": 0, "all": True,
+        })
+        assert r["status"] == "success" and r["data"]["modified_count"] == 3
+        node, _ = read_file(temp_json)
+        assert [c.value for c in node.child_by_key("items").children] == [0, 0, 0]

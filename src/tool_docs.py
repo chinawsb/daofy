@@ -1891,8 +1891,8 @@ TOOL_HELP_DOCS: dict = {
         },
     },
     "structured_content": {
-        "summary": "结构化文档统一读写/搜索/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。按 JSONPath 路径读写，自动生成 JSON Schema。",
-        "description": "结构化文档统一读写/搜索/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。按 JSONPath 路径读写，自动生成 JSON Schema。",
+        "summary": "结构化文档统一读写/搜索/新增/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。按 JSONPath 路径读写，自动生成 JSON Schema。",
+        "description": "结构化文档统一读写/搜索/新增/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。按 JSONPath 路径读写，自动生成 JSON Schema。",
         "triggers": [
             "结构化文档、DFM文件、XML配置、JSON数据、MessagePack、ProtoBuf、读写配置文件",
             "修改组件属性、添加组件、搜索组件、路径查询、JSON Schema生成",
@@ -1905,7 +1905,8 @@ TOOL_HELP_DOCS: dict = {
         "actions": {
             "read": "读取结构化文件，返回 JSON / Schema / both。path 参数截取子树，output 控制返回格式。",
             "get_schema": "生成目标文件的 JSON Schema，帮助 LLM 理解文档结构用于后续路径构造。",
-            "set": "按 JSONPath 路径修改节点值。例如 path='$.Form.Left' value='200'。",
+            "set": "按 JSONPath 路径修改节点值。默认要求唯一匹配；create=true 时路径缺失则自动创建，all=true 时允许多匹配全部替换。例如 path='$.database.host' value='localhost' create=true。",
+            "add": "在父节点下新增子节点并赋值（JSON/XML/MessagePack）。path 为父节点，key 为新节点名，value 可为标量或嵌套对象/数组。DFM 请用 manage_component(action='add')。",
             "search": "按 JSONPath 路径搜索节点，支持通配符 (*)、递归下降 (..)、过滤表达式 ([?@.name=='Button1'])。",
         },
         "action_params": {
@@ -1939,16 +1940,34 @@ TOOL_HELP_DOCS: dict = {
                 ],
             },
             "set": {
-                "description": "按 JSONPath 路径修改节点值",
+                "description": "按 JSONPath 路径修改节点值。默认：路径必须唯一匹配，无匹配报错不写文件；create=True 自动创建缺失节点；all=True 允许多匹配全部替换",
                 "required": ["file_path", "path", "value"],
                 "optional": {
+                    "create": "路径不存在时自动创建缺失节点并赋值（默认 false）",
+                    "all": "路径匹配多个节点时全部替换（默认 false，多个匹配直接报错并列出现有路径）",
                     "format": "强制格式（默认从扩展名检测）",
                     "proto_file": "ProtoBuf 模式时传入 .proto 文件绝对路径",
                     "message_name": "ProtoBuf 模式时传入消息名",
                 },
                 "examples": [
-                    'structured_content(action="set", file_path="MainForm.dfm", path="$.Form.Left", value="200")',
                     'structured_content(action="set", file_path="config.json", path="$.debug", value="true")',
+                    'structured_content(action="set", file_path="config.json", path="$.database.host", value="localhost", create=true)',
+                    'structured_content(action="set", file_path="config.json", path="$.services[*].timeout", value=30, all=true)',
+                ],
+            },
+            "add": {
+                "description": "在父节点下新增子节点并赋值（JSON/XML/MessagePack）。DFM/LFM/FMX 请用 manage_component(action='add')",
+                "required": ["file_path", "path"],
+                "optional": {
+                    "key": "新子节点键名；父节点是 object 时必填，数组父节点可省略（XML 自动用父标签名）",
+                    "value": "新值，支持标量或嵌套 dict/list（递归生成子树）；省略则为 null",
+                    "format": "强制格式（默认从扩展名检测）",
+                },
+                "examples": [
+                    'structured_content(action="add", file_path="config.json", path="$.database", key="host", value="localhost")',
+                    'structured_content(action="add", file_path="config.json", path="$.database", key="pool", value={"min": 1, "max": 10})',
+                    'structured_content(action="add", file_path="config.json", path="$.tags", value="new")',
+                    'structured_content(action="add", file_path="config.xml", path="$.root", key="item", value="1")',
                 ],
             },
             "search": {

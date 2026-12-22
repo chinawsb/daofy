@@ -148,7 +148,7 @@ Daofy 内置 Delphi GUI/Console 自动化测试框架，支持 AI 驱动的 UI �
 | `generate_copyright` | 软著文档生成：源代码/说明书/摘要自动生成（PDF 浏览器渲染+自动校验） |
 | `experience` | 经验记忆管理：保存/搜索/更新/合并/删除 AI 成功解决问题的做法；定期清理低价值条目（prune）；模型加载后重建缺失向量（rebuild_embedding） |
 | `ocr` | 图像分析：文字识别(recognize)/文本框(detect)/截图比对(diff)/颜色分析(color)/图标匹配(match) |
-| `structured_content` | 结构化文档统一读写/搜索/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。read(读取)/get_schema(生成JSON Schema)/set(按JSONPath修改)/search(路径搜索) |
+| `structured_content` | 结构化文档统一读写/搜索/新增/修改 — DFM/LFM/FMX/XML/JSON/MessagePack/ProtoBuf。read(读取)/get_schema(生成JSON Schema)/set(按JSONPath修改)/add(新增子节点)/search(路径搜索) |
 
 ## 系统要求
 
@@ -572,7 +572,12 @@ Copyright (c) 2026 Equilibrium Software Development Co., Ltd, Jilin
 
 ## 版本历史
 
-### v2026.11.03 (最新)
+### v2026.12.22 (latest)
+
+- **Structured content writes**: add child nodes, create missing paths with `set create=True`, and opt into explicit multi-match updates with `all=True`.
+- **Protected PAS synchronization**: `manage_component` now uses the same lock, backup, authorization, atomic replacement, and dirty-file tracking path as `delphi_file`.
+- **Automation popup menus**: target a named popup menu with `MenuComponent|Caption` in `DoDlgClick`.
+- **Release validation**: `pytest -q` passed with 1647 tests, 85 skips, and 36 subtests.
 
 - **MCP 工具路径绝对路径校验**: 在 `server.call_tool` 接口边界统一校验白名单路径字段，拒绝相对路径，避免 MCP 服务 CWD 不一致导致文件读写/编译/部署落到错误位置；JSONPath、项目相对字段不强制
 - **配置说明文档**: 新增 [`docs/configuration.md`](docs/configuration.md)，覆盖项目级/全局参数、优先级、多版本/旧版 Delphi/包安装/部署/CI 场景、错误码与迁移

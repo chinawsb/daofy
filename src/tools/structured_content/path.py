@@ -181,23 +181,167 @@ def query_first(node: StructuredNode, expression: str) -> Optional[StructuredNod
 
 
 def set_value(node: StructuredNode, expression: str, value: Any) -> int:
-    """按 JSONPath 表达式设置节点值。
+    """按 JSONPath 表达式设置节点值（匹配到多个节点时全部赋值）。
 
     Args:
         node: 根节点。
         expression: JSONPath 表达式。
-        value: 新值（字符串或 JSON 兼容类型）。
+        value: 新值（标量 / dict / list；dict/list 会替换为子树）。
 
     Returns:
         修改的节点数。
     """
     targets = query(node, expression)
     for t in targets:
-        t.value = value
-        if not isinstance(value, (str, int, float, bool)):
-            t.kind = "string"
-            t.value = str(value)
+        _assign_value(t, value)
     return len(targets)
+
+
+def _assign_value(node: StructuredNode, value: Any) -> None:
+    """把 value 赋给节点，dict/list 递归重建子树，标量同步 kind。"""
+    if isinstance(value, (dict, list)):
+        fresh = StructuredNode.from_json_compatible(value, key=node.key)
+        node.kind = fresh.kind
+        node.value = fresh.value
+        node.children = fresh.children
+        return
+    node.value = value
+    if isinstance(value, bool):
+        node.kind = "boolean"
+    elif isinstance(value, (int, float)):
+        node.kind = "number"
+    elif value is None:
+        node.kind = "null"
+    else:
+        node.kind = "string"
+
+
+# ── 路径展示 / 自动创建 ─────────────────────────────────────────────
+
+_KEY_RE = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def _join_key(path: str, key: str) -> str:
+    """拼接子节点路径；非标识符 key 用 ["..."] 形式避免点号歧义。"""
+    if _KEY_RE.match(key):
+        return f"{path}.{key}"
+    return f'{path}["{key}"]'
+
+
+def find_paths(root: StructuredNode, targets: list[StructuredNode]) -> list[str]:
+    """返回匹配节点对应的 JSONPath 字符串（按树遍历顺序）。"""
+    ids = {id(t) for t in targets}
+    result: list[str] = []
+
+    def walk(node: StructuredNode, path: str) -> None:
+        if id(node) in ids:
+            result.append(path)
+        if node.kind == "array":
+            for i, child in enumerate(node.children):
+                walk(child, f"{path}[{i}]")
+        else:
+            for child in node.children:
+                walk(child, _join_key(path, child.key))
+
+    walk(root, f"$.{root.key}" if root.key else "$")
+    return result
+
+
+def create_path(
+    root: StructuredNode,
+    expression: str,
+    value: Any,
+) -> tuple[StructuredNode, int]:
+    """按 JSONPath 创建缺失节点并赋值（仅支持明确的 key / 数组索引）。
+
+    Args:
+        root: 根节点。
+        expression: JSONPath 表达式。
+        value: 新值。
+
+    Returns:
+        (最终节点, 新建节点数)。
+
+    Raises:
+        ValueError: 路径含通配符/递归/过滤，或数组索引越界。
+    """
+    tokens = [t for t in _tokenise(expression) if t[0] != "root"]
+    if not tokens:
+        raise ValueError("不能通过 create 覆盖根节点，请改用 action='add' 或提供子路径")
+
+    node = root
+    created = 0
+    for i, (typ, val) in enumerate(tokens):
+        last = i == len(tokens) - 1
+
+        if typ in ("descendant", "wildcard", "filter"):
+            raise ValueError(
+                f"create=True 不支持路径段 {typ}（{expression}），"
+                "请使用明确的 key 或数组索引"
+            )
+
+        if typ == "key":
+            child = node.child_by_key(val)
+            if child is None and not created and val == node.key:
+                # XML 根标签：$.root 指向根节点自身（与 query 行为一致）
+                child = node
+            if child is None:
+                if node.kind != "object":
+                    raise ValueError(
+                        f"路径段 '{val}' 的父节点不是 object（kind={node.kind}），无法创建"
+                    )
+                if last:
+                    node = add_child(node, val, value)
+                    return node, created + 1
+                child = StructuredNode(key=val, kind="object")
+                node.children.append(child)
+                created += 1
+            elif last:
+                _assign_value(child, value)
+            node = child
+            continue
+
+        # typ == "index"
+        if node.kind != "array":
+            raise ValueError(
+                f"索引 [{val}] 的父节点不是 array（kind={node.kind}），无法创建"
+            )
+        if val < len(node.children):
+            child = node.children[val]
+            if last:
+                _assign_value(child, value)
+            node = child
+            continue
+        if val > len(node.children):
+            raise ValueError(
+                f"数组索引 [{val}] 越界，当前长度 {len(node.children)}，"
+                f"只能追加到 [{len(node.children)}]"
+            )
+        if last:
+            node = add_child(node, str(val), value)
+            return node, created + 1
+        child = StructuredNode(key=str(val), kind="object")
+        node.children.append(child)
+        created += 1
+        node = child
+
+    return node, created
+
+
+def add_child(parent: StructuredNode, key: str, value: Any) -> StructuredNode:
+    """在父节点下新增子节点并赋值（同名节点已存在时由调用方负责校验）。
+
+    Args:
+        parent: 父节点（object / array）。
+        key: 新节点键名；array 父节点下作为元素 key（JSON 可留空）。
+        value: 新值，支持标量 / dict / list（dict/list 会递归生成子树）。
+
+    Returns:
+        新增的节点。
+    """
+    child = StructuredNode.from_json_compatible(value, key=key)
+    parent.children.append(child)
+    return child
 
 
 def set_value_by_path_keys(root: StructuredNode, keys: list[str], value: Any) -> bool:

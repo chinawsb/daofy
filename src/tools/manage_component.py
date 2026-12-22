@@ -17,7 +17,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..utils.file_backup import detect_encoding
+from ..utils.file_backup import create_backup, detect_encoding
 
 from .dfm_parser import (
     DfmComponent,
@@ -459,16 +459,43 @@ def _prepare_pas_for_add(
     ), None
 
 
-def _write_pas_add_plan(plan: _PasAddPlan) -> Optional[str]:
-    temp_path = file_tool._make_temp_write_path(plan.file_path)
+def _write_pas_synced_text(
+    target_pas: str,
+    updated_text: str,
+    encoding: str,
+    operation: str,
+) -> Optional[str]:
+    """通过受保护写入路径写回重新生成的 PAS 文件。
+
+    manage_component 重写整个 PAS 文件，必须与 delphi_file 使用同一套写入保护：
+    同文件 RWLock、__history 备份、授权写入登记、临时文件原子替换、写后脏标记。
+
+    Args:
+        target_pas: 目标 PAS 文件路径。
+        updated_text: 重新生成后的完整文件内容。
+        encoding: 写出编码。
+        operation: 授权写入的操作名（sync_pas_add/remove/modify）。
+
+    Returns:
+        None 表示成功；失败时返回错误信息字符串。
+    """
+    lock_err = file_tool._acquire_write_lock(target_pas)
+    if lock_err:
+        return lock_err
+
+    temp_path = file_tool._make_temp_write_path(target_pas)
     try:
-        file_tool._write_text_temp(temp_path, plan.updated_text, plan.encoding)
+        file_tool._write_text_temp(temp_path, updated_text, encoding)
+        backup_path = create_backup(target_pas)
+        if not backup_path:
+            return "创建备份失败，已取消写入"
         record_authorized_write(
-            plan.file_path,
+            target_pas,
             tool="manage_component",
-            operation="sync_pas_add",
+            operation=operation,
         )
-        file_tool._replace_with_temp(temp_path, plan.file_path)
+        file_tool._replace_with_temp(temp_path, target_pas)
+        file_tool._mark_dirty(target_pas)
         return None
     except (OSError, UnicodeError) as e:
         logger.warning("写入 PAS 文件失败: %s", e)
@@ -479,6 +506,16 @@ def _write_pas_add_plan(plan: _PasAddPlan) -> Optional[str]:
                 os.remove(temp_path)
             except OSError:
                 logger.debug("清理 PAS 临时文件失败: %s", temp_path)
+        file_tool._release_write_lock(target_pas)
+
+
+def _write_pas_add_plan(plan: _PasAddPlan) -> Optional[str]:
+    return _write_pas_synced_text(
+        plan.file_path,
+        plan.updated_text,
+        plan.encoding,
+        "sync_pas_add",
+    )
 
 
 def _sync_pas_for_remove(
@@ -510,17 +547,11 @@ def _sync_pas_for_remove(
     except OSError:
         pass
 
-    try:
-        record_authorized_write(
-            target_pas,
-            tool="manage_component",
-            operation="sync_pas_remove",
-        )
-        with open(target_pas, 'w', encoding=enc, newline='') as f:
-            f.write(new_pas)
-    except OSError as e:
-        logger.warning("写入 PAS 文件失败: %s", e)
-        return {"status": "failed", "message": str(e)}
+    write_error = _write_pas_synced_text(
+        target_pas, new_pas, enc, "sync_pas_remove",
+    )
+    if write_error:
+        return {"status": "failed", "message": write_error}
 
     pas_after = 0
     try:
@@ -587,17 +618,11 @@ def _sync_pas_for_modify(
     except OSError:
         pass
 
-    try:
-        record_authorized_write(
-            target_pas,
-            tool="manage_component",
-            operation="sync_pas_modify",
-        )
-        with open(target_pas, 'w', encoding=enc, newline='') as f:
-            f.write(new_pas)
-    except OSError as e:
-        logger.warning("写入 PAS 文件失败: %s", e)
-        return {"status": "failed", "message": str(e)}
+    write_error = _write_pas_synced_text(
+        target_pas, new_pas, enc, "sync_pas_modify",
+    )
+    if write_error:
+        return {"status": "failed", "message": write_error}
 
     pas_after = 0
     try:

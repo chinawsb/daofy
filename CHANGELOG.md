@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2026.12.22] - 2026-12-22
+
+### Added
+
+- Extended `structured_content` with `add`, `set create=True`, and explicit `all=True` updates for JSON, XML, MessagePack, and ProtoBuf-compatible documents.
+- Added guarded path creation, multi-match reporting, and file modification status details for structured content writes.
+- Added runtime popup menu targeting with `MenuComponent|Caption` support to the Delphi automation processor.
+
+### Fixed
+
+- Routed `manage_component` PAS synchronization through the protected write path with locking, backups, authorization tracking, atomic replacement, and dirty-file marking.
+- Blocked structured-content writes to DFM/LFM/FMX files when the generic serializer could lose nested properties, collections, or event handlers.
+
+### Tests
+
+- `pytest -q`: 1647 passed, 85 skipped, 36 subtests passed.
+
 ## [2026.11.03] - 2026-11-03
 
 ### Added

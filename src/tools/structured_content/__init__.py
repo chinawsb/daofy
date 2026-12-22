@@ -11,7 +11,8 @@ structured_content — 结构化文档统一读写/搜索/修改工具。
 核心操作:
   read        读取结构化文件 → JSON / Schema
   get_schema  生成 JSON Schema
-  set         按路径修改值
+  set         按路径修改已存在节点的值
+  add         在父节点下新增子节点并赋值
   search      按 JSONPath 搜索节点
 """
 
@@ -28,26 +29,92 @@ from .parser import (
     detect_format,
     SUPPORTED_FORMATS,
 )
-from .path import query, set_value, query_first
+from .path import (
+    query,
+    set_value,
+    query_first,
+    add_child,
+    create_path,
+    find_paths,
+)
 from .schema_gen import generate_schema
 
 __all__ = ["handle_structured_content", "SUPPORTED_FORMATS"]
 
+# DFM/LFM/FMX 的 StructuredNode 序列化仅覆盖简单属性，嵌套属性/集合/事件格式会丢失，
+# 因此写操作统一引导到 manage_component（使用正式的 dfm_parser.serialize_component）。
+_DFM_FORMATS = {"dfm", "lfm", "fmx"}
+
+
+def _as_bool(value: Any) -> bool:
+    """宽松解析布尔参数（兼容 "true"/"1"/"yes" 字符串）。"""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y")
+    return bool(value)
+
+
+def _dfm_write_blocked(fmt: str) -> dict[str, Any]:
+    """返回 DFM/LFM/FMX 写操作被拒绝的统一结果。"""
+    return {
+        "status": "failed",
+        "error": (
+            f"structured_content 不支持写入 {fmt.upper()} 文件（会丢失嵌套属性/集合/事件格式）。"
+            "请改用 manage_component: action='add' 添加组件, "
+            "action='modify' 修改属性, action='remove' 删除组件"
+        ),
+        "data": {"format": fmt, "file_modified": False},
+    }
+
+
+def _write_back(
+    node: StructuredNode,
+    file_path: str,
+    fmt: str,
+    payload: dict[str, Any],
+    modified_count: int,
+) -> dict[str, Any]:
+    """序列化并写回文件，统一成功/失败返回结构。"""
+    try:
+        write_file(node, file_path, fmt)
+    except (OSError, ValueError) as e:
+        return {
+            "status": "failed",
+            "error": f"写入失败: {e}",
+            "data": {
+                **payload,
+                "format": fmt,
+                "modified_count": modified_count,
+                "file_modified": False,
+            },
+        }
+    return {
+        "status": "success",
+        "data": {
+            **payload,
+            "format": fmt,
+            "file_modified": True,
+        },
+    }
+
 
 async def handle_structured_content(arguments: dict) -> dict[str, Any]:
-    """``structured_content`` — 结构化文档统一读写/查询/修改。
+    """``structured_content`` — 结构化文档统一读写/查询/新增/修改。
 
     Action:
         read         读取文件，返回 JSON / Schema
         get_schema   生成 JSON Schema
-        set          按路径修改值
+        set          按路径修改已存在节点的值
+        add          在父节点下新增子节点并赋值
         search       按 JSONPath 搜索
 
     Args:
         action: 操作类型。
         file_path: 文件路径。
-        path: JSONPath 路径（默认 ``$`` 即根）。
-        value: set action 时的新值。
+        path: JSONPath 路径（默认 ``$`` 即根）。set=目标节点，add=父节点。
+        value: set/add 的新值（dict/list 会递归生成子树）。
+        key: add 时新子节点的键名（object 父节点必填）。
+        create: set 时路径无匹配则自动创建缺失节点并赋值（默认 False）。
+        all: set 时路径匹配多个节点则全部替换（默认 False = 匹配多个直接报错）。
         format: 强制格式（dfm/lfm/fmx/xml/json/msgpack/protobuf）。
                 默认从文件扩展名检测。
         output: read action 的输出格式（"json" | "schema" | "both"）。
@@ -61,7 +128,7 @@ async def handle_structured_content(arguments: dict) -> dict[str, Any]:
     fmt_hint = arguments.get("format")
     output = arguments.get("output", "json")
 
-    if not file_path and action in ("read", "set", "search"):
+    if not file_path and action in ("read", "set", "add", "search"):
         return {"error": "file_path is required"}
 
     # ── 格式检测 ──
@@ -143,23 +210,155 @@ async def handle_structured_content(arguments: dict) -> dict[str, Any]:
     if action == "set":
         if value is None:
             return {"error": "set action requires 'value' parameter"}
+        create = _as_bool(arguments.get("create", False))
+        update_all = _as_bool(arguments.get("all", False))
         try:
             node, fmt = read_file(file_path, fmt)
         except FileNotFoundError:
             return {"status": "failed", "error": f"文件不存在: {file_path}"}
         except ValueError as e:
             return {"status": "failed", "error": str(e)}
-        count = set_value(node, path_expr, value)
-        write_file(node, file_path, fmt)
-        return {
-            "status": "success",
-            "data": {
-                "format": fmt,
+        if fmt in _DFM_FORMATS:
+            return _dfm_write_blocked(fmt)
+
+        targets = query(node, path_expr)
+        if len(targets) > 1 and not update_all:
+            # 默认拒绝批量替换：AI 场景下通配符/递归路径可能误伤大量节点
+            matched = find_paths(node, targets)
+            preview = matched[:10]
+            return {
+                "status": "failed",
+                "error": (
+                    f"路径 '{path_expr}' 匹配到 {len(targets)} 个节点，已拒绝批量替换。"
+                    "请使用更精确的路径，或传 all=True 显式全部替换"
+                ),
+                "data": {
+                    "format": fmt,
+                    "path": path_expr,
+                    "match_count": len(targets),
+                    "matches": preview,
+                    "matches_truncated": len(matched) > len(preview),
+                    "modified_count": 0,
+                    "file_modified": False,
+                },
+            }
+
+        created = 0
+        if targets:
+            count = set_value(node, path_expr, value)
+        elif create:
+            try:
+                _, created = create_path(node, path_expr, value)
+            except ValueError as e:
+                return {
+                    "status": "failed",
+                    "error": f"自动创建失败: {e}",
+                    "data": {
+                        "format": fmt,
+                        "path": path_expr,
+                        "modified_count": 0,
+                        "file_modified": False,
+                    },
+                }
+            count = 1
+        else:
+            # 路径无匹配时绝不落盘：序列化会重排/丢失原文件内容
+            # （JSON 重排缩进、XML 丢注释），因此不能用「成功但改 0 个节点」掩盖失败。
+            return {
+                "status": "failed",
+                "error": (
+                    f"路径 '{path_expr}' 无匹配节点，文件未修改: {file_path}。"
+                    "如需自动创建缺失节点，请传 create=True"
+                ),
+                "data": {
+                    "format": fmt,
+                    "path": path_expr,
+                    "modified_count": 0,
+                    "file_modified": False,
+                },
+            }
+
+        return _write_back(
+            node, file_path, fmt,
+            {
                 "path": path_expr,
                 "modified_count": count,
-                "message": f"已修改 {count} 个节点",
+                "created_count": created,
+                "message": (
+                    f"已创建 {created} 个节点并赋值" if created
+                    else f"已修改 {count} 个节点"
+                ),
+            },
+            modified_count=count,
+        )
+
+    # ── add ─────────────────────────────────────────────────────
+    if action == "add":
+        key = arguments.get("key", "")
+        try:
+            node, fmt = read_file(file_path, fmt)
+        except FileNotFoundError:
+            return {"status": "failed", "error": f"文件不存在: {file_path}"}
+        except ValueError as e:
+            return {"status": "failed", "error": str(e)}
+        if fmt in _DFM_FORMATS:
+            return _dfm_write_blocked(fmt)
+
+        targets = query(node, path_expr)
+        if not targets:
+            return {
+                "status": "failed",
+                "error": f"父节点路径 '{path_expr}' 无匹配，未新增节点: {file_path}",
+                "data": {"format": fmt, "path": path_expr, "file_modified": False},
             }
-        }
+        if len(targets) > 1:
+            return {
+                "status": "failed",
+                "error": (
+                    f"父节点路径 '{path_expr}' 匹配到 {len(targets)} 个节点，"
+                    "请使用更精确的路径（数组索引或完整 key）"
+                ),
+                "data": {"format": fmt, "path": path_expr, "file_modified": False},
+            }
+        parent = targets[0]
+        if parent.kind not in ("object", "array"):
+            return {
+                "status": "failed",
+                "error": f"父节点 '{path_expr}' 是叶子节点（kind={parent.kind}），不能添加子节点",
+                "data": {"format": fmt, "path": path_expr, "file_modified": False},
+            }
+
+        if parent.kind == "object":
+            if not key:
+                return {
+                    "status": "failed",
+                    "error": "父节点是 object，必须提供 key（新子节点键名）",
+                    "data": {"format": fmt, "path": path_expr, "file_modified": False},
+                }
+            if parent.child_by_key(key) is not None:
+                return {
+                    "status": "failed",
+                    "error": f"子节点 '{key}' 已存在，如需改值请用 action='set'",
+                    "data": {"format": fmt, "path": path_expr, "file_modified": False},
+                }
+        elif fmt == "xml":
+            # XML 适配器按 tag 分组，数组元素必须与父节点同 tag
+            key = parent.key
+        else:
+            key = key or str(len(parent.children))
+
+        new_node = add_child(parent, key, value)
+        return _write_back(
+            node, file_path, fmt,
+            {
+                "path": path_expr,
+                "key": new_node.key,
+                "kind": new_node.kind,
+                "modified_count": 1,
+                "message": f"已在 '{path_expr}' 下新增节点 '{new_node.key}'",
+            },
+            modified_count=1,
+        )
 
     # ── search ──────────────────────────────────────────────────
     if action == "search":
@@ -180,4 +379,4 @@ async def handle_structured_content(arguments: dict) -> dict[str, Any]:
             }
         }
 
-    return {"error": f"未知 action: {action}, 支持: read, get_schema, set, search"}
+    return {"error": f"未知 action: {action}, 支持: read, get_schema, set, add, search"}
